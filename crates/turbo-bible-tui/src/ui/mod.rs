@@ -33,6 +33,7 @@ use crate::db::Passage;
 pub struct PaneRender<'a> {
     pub passage: &'a Passage,
     pub cursor_verse: i64,
+    pub continuation: usize,
     pub selection: Option<(i64, i64)>,
     pub bookmarked: &'a std::collections::BTreeSet<i64>,
     /// The focused pane draws a filled `bright_cyan` title bar + double-line
@@ -90,6 +91,7 @@ impl Frame<'_> {
             passage::PassageView {
                 passage: pane.passage,
                 cursor_verse: pane.cursor_verse,
+                continuation: pane.continuation,
                 selection: pane.selection,
                 bookmarked: pane.bookmarked,
                 is_focused: pane.is_focused,

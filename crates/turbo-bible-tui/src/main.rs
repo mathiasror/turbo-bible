@@ -225,6 +225,8 @@ struct Pane {
     /// loop, where a draw always precedes the first key).
     wrap_width: u16,
     viewport_height: u16,
+    /// Visual row within the logical cursor verse, used only by page motions.
+    continuation: usize,
 }
 
 impl Pane {
@@ -240,6 +242,7 @@ impl Pane {
             origin_label: None,
             wrap_width: 0,
             viewport_height: 0,
+            continuation: 0,
         }
     }
 
@@ -1255,6 +1258,7 @@ impl LoopState {
             return;
         };
         let last = pane.passage.verses.last().map_or(1, |v| v.number);
+        pane.continuation = 0;
         pane.cursor_verse = (pane.cursor_verse + step).clamp(1, last);
         pane.visual_anchor = Some(drag.anchor);
     }
@@ -1386,6 +1390,7 @@ fn build_pane_renders<'a>(
             ui::PaneRender {
                 passage: &pane.passage,
                 cursor_verse: pane.cursor_verse,
+                continuation: pane.continuation,
                 selection,
                 bookmarked,
                 is_focused,
@@ -1547,6 +1552,7 @@ fn close_with_jump(state: &mut LoopState, ctx: &mut AppCtx, p: Position) -> Resu
     let req_verse = p.verse;
     {
         let pane = &mut state.panes[f];
+        pane.continuation = 0;
         jump_to(
             p,
             ctx.db,
@@ -1769,6 +1775,7 @@ fn switch_focused_translation(state: &mut LoopState, ctx: &mut AppCtx, code: &st
             &mut pane.cursor_verse,
         )?;
         pane.translation = code.to_string();
+        pane.continuation = 0;
         // The jump history still holds positions from the *previous*
         // translation; a book/chapter valid there may be absent here, and
         // `history_step` loads without clamping — so a stale entry could blank
@@ -1899,6 +1906,7 @@ fn apply_splash_outcome(
             let f = state.focus;
             {
                 let pane = &mut state.panes[f];
+                pane.continuation = 0;
                 jump_to(
                     p,
                     ctx.db,
@@ -1995,6 +2003,7 @@ impl LoopState {
             // (issue #66, finding #4). Clamp to the passage in case a stored
             // entry out-ranges a re-loaded chapter.
             let target_verse = p.verse;
+            pane.continuation = 0;
             pane.pos = p;
             pane.passage = ctx.db.load_passage(&pane.pos.book, pane.pos.chapter)?;
             pane.cursor_verse = target_verse.unwrap_or(1).clamp(1, max_verse(&pane.passage));
@@ -2191,6 +2200,7 @@ impl LoopState {
         };
         {
             let pane = &mut self.panes[f];
+            pane.continuation = 0;
             jump_to(
                 p,
                 ctx.db,
@@ -2324,6 +2334,7 @@ fn dispatch_reading(
                     &mut pane.history,
                     wrap_width,
                     viewport_height,
+                    &mut pane.continuation,
                 )?
             };
             match result {
@@ -2708,6 +2719,7 @@ fn apply_action(
     history: &mut History,
     wrap_width: u16,
     viewport_height: u16,
+    continuation: &mut usize,
 ) -> Result<ActionResult> {
     let nav_ = Navigator::new(books);
     let last = max_verse(passage);
@@ -2724,7 +2736,28 @@ fn apply_action(
     // A page-motion count multiplies the line step (`2Ctrl-F` = two screenfuls);
     // 0 is treated as 1 so a stray count never freezes the motion.
     let count = |n: u16| i64::from(n.max(1));
+    let line_delta = match action {
+        Action::HalfPageDown(n) => half_lines * count(n),
+        Action::HalfPageUp(n) => -half_lines * count(n),
+        Action::PageDown(n) => page_lines * count(n),
+        Action::PageUp(n) => -page_lines * count(n),
+        _ => 0,
+    };
+    if line_delta != 0 {
+        (*cursor_verse, *continuation) = render::verse_after_paging(
+            passage,
+            *cursor_verse,
+            *continuation,
+            wrap_width,
+            line_delta,
+        );
+        return Ok(ActionResult::Continue);
+    }
+    *continuation = 0;
     match action {
+        Action::HalfPageDown(_) | Action::HalfPageUp(_) | Action::PageDown(_) | Action::PageUp(_) => {
+            unreachable!("page motions return above")
+        }
         Action::Quit => Ok(ActionResult::Quit),
         Action::CursorDown(n) => {
             *cursor_verse = (*cursor_verse + i64::from(n)).min(last);
@@ -2732,36 +2765,6 @@ fn apply_action(
         }
         Action::CursorUp(n) => {
             *cursor_verse = (*cursor_verse - i64::from(n)).max(1);
-            Ok(ActionResult::Continue)
-        }
-        // Page motions scale the line step by the count (`2Ctrl-D` scrolls two
-        // half-pages) rather than re-paging N times (issue #66, finding #15).
-        Action::HalfPageDown(n) => {
-            *cursor_verse =
-                render::verse_after_paging(passage, *cursor_verse, wrap_width, half_lines * count(n));
-            Ok(ActionResult::Continue)
-        }
-        Action::HalfPageUp(n) => {
-            *cursor_verse = render::verse_after_paging(
-                passage,
-                *cursor_verse,
-                wrap_width,
-                -half_lines * count(n),
-            );
-            Ok(ActionResult::Continue)
-        }
-        Action::PageDown(n) => {
-            *cursor_verse =
-                render::verse_after_paging(passage, *cursor_verse, wrap_width, page_lines * count(n));
-            Ok(ActionResult::Continue)
-        }
-        Action::PageUp(n) => {
-            *cursor_verse = render::verse_after_paging(
-                passage,
-                *cursor_verse,
-                wrap_width,
-                -page_lines * count(n),
-            );
             Ok(ActionResult::Continue)
         }
         Action::GotoTop => {
@@ -3118,8 +3121,12 @@ fn verse_at_pane_point(pane: &Pane, rect: Rect, row: u16) -> Option<i64> {
         None,
         rect.width,
     );
-    let cursor_line = render::line_index_for_verse(&rendered, pane.cursor_verse);
-    let scroll = render::scroll_offset(rendered.len(), cursor_line, rect.height as usize);
+    let scroll = render::passage_scroll(
+        &rendered,
+        pane.cursor_verse,
+        pane.continuation,
+        usize::from(rect.height),
+    );
     render::verse_at_screen_row(&rendered, scroll, rect.top(), row)
 }
 
@@ -3161,6 +3168,9 @@ fn reading_mouse_down(
         // Extend: keep (or set) the anchor, move the cursor to the click.
         let anchor = pane.visual_anchor.unwrap_or(pane.cursor_verse);
         pane.visual_anchor = Some(anchor);
+        if verse != pane.cursor_verse {
+            pane.continuation = 0;
+        }
         pane.cursor_verse = verse;
         state.mouse_drag = Some(MouseDrag {
             pane: i,
@@ -3169,6 +3179,9 @@ fn reading_mouse_down(
         });
     } else {
         // Plain click: move the cursor, drop any selection.
+        if verse != pane.cursor_verse {
+            pane.continuation = 0;
+        }
         pane.cursor_verse = verse;
         pane.visual_anchor = None;
         state.mouse_drag = Some(MouseDrag {
@@ -3216,6 +3229,9 @@ fn reading_mouse_drag(state: &mut LoopState, me: MouseEvent, area: Rect) {
         // A drag is a selection: anchor the fixed end, follow with the cursor
         // (even when still on the anchor verse — that's a one-verse selection).
         pane.visual_anchor = Some(drag.anchor);
+        if verse != pane.cursor_verse {
+            pane.continuation = 0;
+        }
         pane.cursor_verse = verse;
     }
     state.mouse_drag = Some(drag);
@@ -3643,6 +3659,7 @@ mod tests {
             &mut ctx.3,
             70,
             20,
+            &mut 0,
         )
         .expect("apply_action")
     }

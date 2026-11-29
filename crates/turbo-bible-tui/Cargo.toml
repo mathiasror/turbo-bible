@@ -52,6 +52,7 @@ sha2.workspace = true
 smallvec = "1"
 tempfile.workspace = true
 toml.workspace = true
+unicode-linebreak = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 zstd.workspace = true
