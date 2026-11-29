@@ -1,5 +1,7 @@
 //! Small text-shaping helpers shared by the reading view and the splash.
 
+use unicode_linebreak::linebreaks;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 /// Terminal display width of `s`, in cells: wide (CJK/fullwidth) glyphs count
@@ -12,35 +14,53 @@ pub fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
-/// Greedy whitespace-respecting word wrap. Splits `text` into lines no wider
-/// than `max_width` display columns; a word wider than `max_width` becomes its
-/// own (over-long) line rather than being broken.
-///
-/// `max_width == 0` returns a single line containing the input unchanged.
+/// Wrap at Unicode line-break opportunities where possible, falling back to
+/// grapheme boundaries for an oversized segment. The slices partition the
+/// input exactly: punctuation and whitespace belong to one row or the next.
 pub fn word_wrap(text: &str, max_width: usize) -> Vec<String> {
-    if max_width == 0 {
-        return vec![text.to_string()];
+    if max_width == 0 || text.is_empty() {
+        return vec![text.to_owned()];
     }
-    let mut out: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        if current.is_empty() {
-            current = word.to_string();
-            continue;
+    let mut breaks = linebreaks(text).peekable();
+    let graphemes: Vec<_> = text
+        .grapheme_indices(true)
+        .map(|(start, grapheme)| {
+            let end = start + grapheme.len();
+            while breaks.peek().is_some_and(|&(offset, _)| offset < end) {
+                breaks.next();
+            }
+            let can_break = breaks.peek().is_some_and(|&(offset, _)| offset == end);
+            (end, display_width(grapheme), can_break)
+        })
+        .collect();
+
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut start_byte = 0;
+    while start < graphemes.len() {
+        let mut width = 0;
+        let mut end = start;
+        let mut last_break = None;
+        while let Some(&(_, cells, can_break)) = graphemes.get(end) {
+            // A grapheme wider than the entire pane still gets its own row.
+            if end > start && width + cells > max_width {
+                break;
+            }
+            width += cells;
+            end += 1;
+            if can_break {
+                last_break = Some(end);
+            }
         }
-        // +1 for the joining space.
-        if display_width(&current) + 1 + display_width(word) <= max_width {
-            current.push(' ');
-            current.push_str(word);
-        } else {
-            out.push(std::mem::take(&mut current));
-            current = word.to_string();
+        if end < graphemes.len() {
+            end = last_break.unwrap_or(end);
         }
+        let end_byte = graphemes[end - 1].0;
+        lines.push(text[start_byte..end_byte].to_owned());
+        start = end;
+        start_byte = end_byte;
     }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    out
+    lines
 }
 
 /// Lowercase `s` and strip the Latin diacritics present in the corpus, so an
@@ -92,13 +112,38 @@ mod tests {
     fn wraps_long_paragraph() {
         let out = word_wrap("the quick brown fox jumps", 10);
         assert!(out.iter().all(|l| l.chars().count() <= 10));
-        assert_eq!(out.join(" "), "the quick brown fox jumps");
+        assert_eq!(out.concat(), "the quick brown fox jumps");
     }
 
     #[test]
     fn preserves_words_longer_than_width() {
         let out = word_wrap("supercalifragilistic", 5);
-        assert_eq!(out, vec!["supercalifragilistic".to_string()]);
+        assert_eq!(out, ["super", "calif", "ragil", "istic"]);
+    }
+
+    #[test]
+    fn wrap_preserves_mixed_text_and_grapheme_boundaries() {
+        let text = "  神說：「Cafe\u{301}  👩‍👩‍👧‍👧你好。」　";
+        for width in 2..=20 {
+            let lines = word_wrap(text, width);
+            assert_eq!(lines.concat(), text);
+            assert!(lines.iter().all(|line| display_width(line) <= width));
+            assert_eq!(
+                lines
+                    .iter()
+                    .flat_map(|s| s.graphemes(true))
+                    .collect::<Vec<_>>(),
+                text.graphemes(true).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_wrap_prefers_breaks_that_keep_punctuation_with_its_text() {
+        assert_eq!(
+            word_wrap("神说：「你好。」", 8),
+            ["神说：", "「你", "好。」"]
+        );
     }
 
     #[test]
@@ -120,6 +165,6 @@ mod tests {
         // A char-count metric would see 2 + 1 + 2 = 5 and wrongly keep them on
         // one (visually overflowing) line.
         let out = word_wrap("世界 你好", 7);
-        assert_eq!(out, vec!["世界".to_string(), "你好".to_string()]);
+        assert_eq!(out, ["世界 你", "好"]);
     }
 }

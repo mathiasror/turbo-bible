@@ -299,41 +299,39 @@ pub fn render_passage_with_diff(
             markers.push('+');
         }
 
-        // Pre-wrap the verse text so wrapped lines hang-indent under the
-        // verse number gutter. Append the marker glyph to the last chunk so
-        // it sits at the very end of the verse, not on a row of its own.
-        // Fold embedded newlines to spaces, but only allocate a new String for
-        // the rare verse that actually contains one — most don't, and this runs
-        // for every verse on every draw.
-        let text: std::borrow::Cow<'_, str> = if v.text.contains('\n') {
-            v.text.replace('\n', " ").into()
+        // Fold embedded line breaks and tabs into display spaces. All other
+        // whitespace stays in the wrapped body, and the DB text is untouched.
+        let text = v.text.as_str();
+        let text: std::borrow::Cow<'_, str> = if text.contains(['\r', '\n', '\t']) {
+            text.replace("\r\n", " ")
+                .replace(['\r', '\n', '\t'], " ")
+                .into()
         } else {
-            v.text.as_str().into()
+            text.into()
         };
-        let body_w = (wrap_width as usize)
-            .saturating_sub(PANEL_PAD + VERSE_PREFIX + poetry_indent)
-            .clamp(20, MAX_BODY_WIDTH);
-        // Empty verse text means an intentional omission (e.g. BSB Matt 17:21):
-        // show the placeholder rather than letting word_wrap return nothing and
-        // leaving a lone, broken-looking verse number.
-        let omitted = text.trim().is_empty();
-        let mut chunks = if omitted {
-            vec![OMITTED_PLACEHOLDER.to_string()]
-        } else {
-            word_wrap(text.as_ref(), body_w)
-        };
-        if chunks.is_empty() {
-            chunks.push(String::new());
-        }
+        let number_width = display_width(&num_str);
+        let prefix_width =
+            PANEL_PAD + VERSE_PREFIX + number_width.saturating_sub(VERSE_NUM_WIDTH) + poetry_indent;
+        let width = usize::from(wrap_width);
+        let stacked = width < prefix_width + 2;
+        let indent = if stacked { 0 } else { prefix_width };
+        let body_w = width.saturating_sub(indent).min(MAX_BODY_WIDTH);
+        let omitted = text.is_empty();
+        let body = if omitted { OMITTED_PLACEHOLDER } else { &text };
+        let mut chunks: Vec<_> = word_wrap(body, body_w)
+            .into_iter()
+            .map(|body| (body, String::new()))
+            .collect();
         if !markers.is_empty() {
-            let glyph = format!(" {markers}");
-            let last_len = chunks.last().map_or(0, |s| display_width(s));
-            if last_len + display_width(&glyph) <= body_w {
-                if let Some(last) = chunks.last_mut() {
-                    last.push_str(&glyph);
-                }
+            let (last_body, last_markers) = chunks.last_mut().expect("verse has a row");
+            if display_width(last_body) + 1 + markers.len() <= body_w {
+                *last_markers = format!(" {markers}");
             } else {
-                chunks.push(glyph.trim_start().to_string());
+                chunks.extend(
+                    word_wrap(&markers, body_w)
+                        .into_iter()
+                        .map(|marker| (String::new(), marker)),
+                );
             }
         }
 
@@ -360,14 +358,7 @@ pub fn render_passage_with_diff(
         // Left panel inset; the highlight bar still reaches the border because
         // the pad cell carries the row bg.
         let pad_style = Style::new().bg(row_bg);
-        let mut push_line = |prefix: Vec<Span<'static>>, chunk: &str| {
-            let mut spans = prefix;
-            let (body, tail) = match chunk.rfind(' ') {
-                Some(pos) if chunk[pos + 1..].chars().all(is_marker_glyph) => {
-                    (&chunk[..pos], &chunk[pos..])
-                }
-                _ => (chunk, ""),
-            };
+        let mut push_line = |mut spans: Vec<Span<'static>>, body: &str, tail: &str| {
             // An omitted-verse placeholder rides in italic so it reads as an
             // editorial note rather than scripture text.
             let chunk_body_style = if omitted {
@@ -395,38 +386,39 @@ pub fn render_passage_with_diff(
                 verse: v.number,
             });
         };
-        let (first, rest) = chunks.split_first().expect("chunks is non-empty above");
-        let mut first_prefix = vec![
-            Span::styled(" ".repeat(PANEL_PAD), pad_style),
-            Span::styled(gutter_glyph.to_string(), gutter_style),
-            Span::styled(num_str, verse_num_style(kind)),
-            // Two-space gutter gap in the row bg (see `num_str` above) so the
-            // body text breathes after the number on every row treatment.
-            Span::styled("  ".to_string(), pad_style),
-        ];
-        // Poetry inset rides after the gutter gap, in the row bg, so the number
-        // stays put and only the body shifts right. Skipped for prose, so the
-        // prose span layout is identical to before.
-        if poetry_indent > 0 {
-            first_prefix.push(Span::styled(" ".repeat(poetry_indent), pad_style));
-        }
-        push_line(first_prefix, first);
-        for chunk in rest {
+        let number_style = verse_num_style(kind);
+        if stacked {
+            let number = v.number.to_string();
+            let prefix = if width > display_width(&number) {
+                gutter_glyph
+            } else {
+                ""
+            };
             push_line(
-                vec![Span::styled(
-                    " ".repeat(PANEL_PAD + VERSE_PREFIX + poetry_indent),
-                    body_style,
-                )],
-                chunk,
+                vec![
+                    Span::styled(prefix, gutter_style),
+                    Span::styled(number, number_style),
+                ],
+                "",
+                "",
             );
+        }
+        for (index, (body, tail)) in chunks.iter().enumerate() {
+            let prefix = if index == 0 && !stacked {
+                vec![
+                    Span::styled(" ".repeat(PANEL_PAD), pad_style),
+                    Span::styled(gutter_glyph, gutter_style),
+                    Span::styled(num_str.clone(), number_style),
+                    Span::styled(" ".repeat(2 + poetry_indent), pad_style),
+                ]
+            } else {
+                vec![Span::styled(" ".repeat(indent), body_style)]
+            };
+            push_line(prefix, body, tail);
         }
     }
 
     out
-}
-
-const fn is_marker_glyph(c: char) -> bool {
-    c == '*' || c == '+' || c == ' '
 }
 
 /// Push the verse body onto `spans`, lighting the words whose case-folded form
@@ -477,12 +469,31 @@ pub fn line_index_for_verse(lines: &[RenderedLine], verse: i64) -> usize {
 /// the draw ([`crate::ui::passage::PassageView`]) and the mouse hit-test
 /// ([`verse_at_screen_row`]) agree on which line sits at the pane's top edge.
 #[must_use]
-pub fn scroll_offset(rendered_len: usize, cursor_line: usize, viewport: usize) -> u16 {
-    let target_top = cursor_line.saturating_sub(viewport / 3);
-    let max_top = rendered_len.saturating_sub(viewport);
-    // Scroll fits in `u16`: the rendered chapter is bounded by visible rows ×
-    // wrap width; clamp to u16::MAX in the (unreachable) case where it doesn't.
-    u16::try_from(target_top.min(max_top)).unwrap_or(u16::MAX)
+pub fn scroll_offset(rendered_len: usize, cursor_line: usize, viewport: usize) -> usize {
+    cursor_line
+        .saturating_sub(viewport / 3)
+        .min(rendered_len.saturating_sub(viewport))
+}
+
+/// Clamp a continuation offset when the viewport has been rewrapped.
+fn cursor_line_at(rendered: &[RenderedLine], verse: i64, continuation: usize) -> usize {
+    let first = line_index_for_verse(rendered, verse);
+    let height = rendered[first..]
+        .iter()
+        .take_while(|line| line.verse == verse)
+        .count();
+    first + continuation.min(height.saturating_sub(1))
+}
+
+/// The draw and mouse hit-test must use the same visual scroll anchor.
+pub fn passage_scroll(
+    rendered: &[RenderedLine],
+    verse: i64,
+    continuation: usize,
+    viewport: usize,
+) -> usize {
+    let cursor = cursor_line_at(rendered, verse, continuation);
+    scroll_offset(rendered.len(), cursor, viewport)
 }
 
 /// Map an absolute terminal `click_row` back to the verse it lands on, given a
@@ -494,14 +505,14 @@ pub fn scroll_offset(rendered_len: usize, cursor_line: usize, viewport: usize) -
 #[must_use]
 pub fn verse_at_screen_row(
     rendered: &[RenderedLine],
-    scroll: u16,
+    scroll: usize,
     content_top: u16,
     click_row: u16,
 ) -> Option<i64> {
     if click_row < content_top {
         return None;
     }
-    let idx = usize::from(scroll) + usize::from(click_row - content_top);
+    let idx = scroll + usize::from(click_row - content_top);
     if idx >= rendered.len() {
         return None;
     }
@@ -521,21 +532,30 @@ pub fn verse_at_screen_row(
 pub fn verse_after_paging(
     passage: &Passage,
     from_verse: i64,
+    continuation: usize,
     wrap_width: u16,
     line_delta: i64,
-) -> i64 {
-    // The styling inputs (cursor / selection / peer / bookmarks) don't change
-    // the line *count* per verse — only `wrap_width` and the text do — so a
-    // bare render recovers the same line->verse map the draw will lay out.
+) -> (i64, usize) {
     let empty = std::collections::BTreeSet::new();
     let rendered = render_passage(passage, from_verse, None, &empty, None, wrap_width);
-    if rendered.is_empty() {
-        return from_verse;
+    if rendered.is_empty() || line_delta == 0 {
+        return (from_verse, continuation);
     }
-    let from_idx = i64::try_from(line_index_for_verse(&rendered, from_verse)).unwrap_or(i64::MAX);
-    let last_idx = i64::try_from(rendered.len() - 1).unwrap_or(i64::MAX);
-    let target = usize::try_from((from_idx + line_delta).clamp(0, last_idx)).unwrap_or(0);
-    nearest_verse(&rendered, target, line_delta >= 0).unwrap_or(from_verse)
+    let from = cursor_line_at(&rendered, from_verse, continuation);
+    let target = from
+        .saturating_add_signed(isize::try_from(line_delta).unwrap_or(if line_delta < 0 {
+            isize::MIN
+        } else {
+            isize::MAX
+        }))
+        .min(rendered.len() - 1);
+    let verse = nearest_verse(&rendered, target, line_delta >= 0).unwrap_or(from_verse);
+    let row = if rendered[target].verse == verse {
+        target - line_index_for_verse(&rendered, verse)
+    } else {
+        0
+    };
+    (verse, row)
 }
 
 /// The nearest verse-bearing line to `idx`, scanning the travel direction
@@ -717,7 +737,7 @@ mod render_tests {
         let viewport = 10;
         let cursor_line = line_index_for_verse(&rendered, 2);
         let scroll = scroll_offset(rendered.len(), cursor_line, viewport);
-        let screen_row = u16::try_from(cursor_line - scroll as usize).unwrap();
+        let screen_row = u16::try_from(cursor_line - scroll).unwrap();
         assert_eq!(
             verse_at_screen_row(&rendered, scroll, 0, screen_row),
             Some(2)
@@ -1427,12 +1447,12 @@ mod render_tests {
         let verses: Vec<Verse> = (1..=10).map(|n| v(n, "short")).collect();
         let p = passage_with(verses, vec![]);
         assert_eq!(
-            verse_after_paging(&p, 1, 80, 4),
+            verse_after_paging(&p, 1, 0, 80, 4).0,
             5,
             "down 4 lines from v1 lands on v5",
         );
         assert_eq!(
-            verse_after_paging(&p, 5, 80, -3),
+            verse_after_paging(&p, 5, 0, 80, -3).0,
             2,
             "up 3 lines from v5 lands on v2",
         );
@@ -1453,7 +1473,7 @@ mod render_tests {
             "precondition: v2 must wrap to multiple rows",
         );
         assert_eq!(
-            verse_after_paging(&p, 1, wrap, 2),
+            verse_after_paging(&p, 1, 0, wrap, 2).0,
             2,
             "2 lines down from v1 lands inside the wrapped v2, not on v3",
         );
@@ -1464,12 +1484,12 @@ mod render_tests {
         let verses: Vec<Verse> = (1..=5).map(|n| v(n, "short")).collect();
         let p = passage_with(verses, vec![]);
         assert_eq!(
-            verse_after_paging(&p, 5, 80, 999),
+            verse_after_paging(&p, 5, 0, 80, 999).0,
             5,
             "paging past the end clamps to the last verse",
         );
         assert_eq!(
-            verse_after_paging(&p, 1, 80, -999),
+            verse_after_paging(&p, 1, 0, 80, -999).0,
             1,
             "paging past the top clamps to the first verse",
         );
@@ -1488,14 +1508,71 @@ mod render_tests {
             }],
         );
         for delta in 1..=5 {
-            let got = verse_after_paging(&p, 1, 80, delta);
+            let got = verse_after_paging(&p, 1, 0, 80, delta).0;
             assert!(got > 0, "delta {delta} resolved to a non-verse row ({got})");
+        }
+    }
+
+    #[test]
+    fn paging_through_a_verse_taller_than_the_viewport_keeps_its_identity() {
+        let p = passage_with(vec![v(1, &"天地".repeat(26)), v(2, "末")], vec![]);
+        let rendered = render_passage(&p, 1, None, &BTreeSet::new(), None, 12);
+        let first = line_index_for_verse(&rendered, 1);
+        let mut covered = std::collections::BTreeSet::new();
+        let mut cursor = (1, 0);
+        let height = 4;
+        loop {
+            let top = passage_scroll(&rendered, cursor.0, cursor.1, height);
+            covered.extend(top..(top + height).min(rendered.len()));
+            assert_eq!(verse_at_screen_row(&rendered, top, 0, 2), Some(1));
+            let next = verse_after_paging(&p, cursor.0, cursor.1, 12, height as i64);
+            assert_ne!(next, cursor);
+            if next.0 != 1 {
+                break;
+            }
+            cursor = next;
+        }
+        let end = line_index_for_verse(&rendered, 2);
+        assert!((first..end).all(|row| covered.contains(&row)));
+        assert!(verse_after_paging(&p, 2, 0, 12, -(height as i64)).1 > 0);
+    }
+
+    #[test]
+    fn mixed_script_verse_renders_every_body_segment_and_keeps_markers() {
+        let text = "  天地  Cafe\u{301} \t「你好。」　abcdefghijk";
+        let mut verse = v(11, text);
+        verse.footnote_count = 1;
+        verse.xref_note_count = 1;
+        let p = passage_with(vec![verse], vec![]);
+        for width in [5, 10, 19, 32, 70, 140] {
+            let rows = render_passage(&p, 0, None, &BTreeSet::new(), None, width);
+            let mut rows = rows.iter().filter(|row| row.verse == 11);
+            let first = rows.next().unwrap();
+            let stacked = usize::from(width) < PANEL_PAD + VERSE_PREFIX + 2;
+            let first_body = if stacked { 2 } else { 4 };
+            let mut body = String::new();
+            let mut markers = String::new();
+            for span in first
+                .line
+                .spans
+                .iter()
+                .skip(first_body)
+                .chain(rows.flat_map(|row| row.line.spans.iter().skip(1)))
+            {
+                if span.content.trim() == "*+" {
+                    markers.push_str(span.content.trim());
+                } else {
+                    body.push_str(&span.content);
+                }
+            }
+            assert_eq!(body, text.replace('\t', " "));
+            assert_eq!(markers, "*+");
         }
     }
 
     #[test]
     fn paging_zero_lines_stays_put() {
         let p = passage_with(vec![v(1, "a"), v(2, "b"), v(3, "c")], vec![]);
-        assert_eq!(verse_after_paging(&p, 2, 80, 0), 2);
+        assert_eq!(verse_after_paging(&p, 2, 0, 80, 0).0, 2);
     }
 }

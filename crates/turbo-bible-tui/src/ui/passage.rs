@@ -14,6 +14,7 @@ use crate::theme;
 pub struct PassageView<'a> {
     pub passage: &'a Passage,
     pub cursor_verse: i64,
+    pub continuation: usize,
     pub selection: Option<(i64, i64)>,
     pub bookmarked: &'a std::collections::BTreeSet<i64>,
     /// In a compare split, the focused pane wears a filled title bar, a
@@ -187,14 +188,17 @@ impl Widget for PassageView<'_> {
             inner.width,
             self.word_diff,
         );
-        let cursor_line = crate::render::line_index_for_verse(&rendered, self.cursor_verse);
-        let viewport = inner.height as usize;
-        let scroll = crate::render::scroll_offset(rendered.len(), cursor_line, viewport);
-
-        let lines: Vec<Line<'static>> = pad_to_width(&rendered, inner.width);
+        let viewport = usize::from(inner.height);
+        let scroll = crate::render::passage_scroll(
+            &rendered,
+            self.cursor_verse,
+            self.continuation,
+            viewport,
+        );
+        let end = (scroll + viewport).min(rendered.len());
+        let lines: Vec<Line<'static>> = pad_to_width(&rendered[scroll..end], inner.width);
         Paragraph::new(lines)
             .style(Style::new().bg(theme::blue()))
-            .scroll((scroll, 0))
             .render(inner, buf);
     }
 }
@@ -246,6 +250,7 @@ mod tests {
             PassageView {
                 passage: &p,
                 cursor_verse: 1,
+                continuation: 0,
                 selection: None,
                 bookmarked: &bm,
                 is_focused: true,
@@ -287,6 +292,7 @@ mod tests {
             PassageView {
                 passage: &p,
                 cursor_verse: 1,
+                continuation: 0,
                 selection: None,
                 bookmarked: &bm,
                 is_focused: true,
@@ -316,6 +322,7 @@ mod tests {
             PassageView {
                 passage: &p,
                 cursor_verse: 1,
+                continuation: 0,
                 selection: None,
                 bookmarked: &bm,
                 is_focused: false,
@@ -346,6 +353,7 @@ mod tests {
             PassageView {
                 passage: &p,
                 cursor_verse: 1,
+                continuation: 0,
                 selection: None,
                 bookmarked: &bm,
                 is_focused: true,
@@ -377,6 +385,7 @@ mod tests {
             PassageView {
                 passage: &p,
                 cursor_verse: 1,
+                continuation: 0,
                 selection: None,
                 bookmarked: &bm,
                 is_focused: true,
